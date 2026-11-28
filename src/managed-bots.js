@@ -15,6 +15,7 @@ import {
 import { decryptSecret } from './crypto.js';
 import { safeHttpText } from './target-safety.js';
 import { getAutdogsPlayerStats } from './external-player-tracker.js';
+import { normalizeTrackerJoinMode, trackerJoinDestinations, renderTrackerJoinIngame, renderTrackerJoinDiscord } from './managed-tracker-join.js';
 import { factionMatches, normalizeSteamId64, playerFaction, playerHasPlayableFaction, playerSteamId, playerWardogsApiId, wardogsPlayerRows , wardogsReportedPlayerCount } from './wardogs-players.js';
 import { createManagedJoinTracker, managedJoinCandidates, managedMatchBoundary, markManagedJoinBoundary, managedWelcomeFailed, managedWelcomeSucceeded, managedWelcomeTargets, renderManagedWelcomeMessage } from './managed-welcome.js';
 import { desiredDynamicServerName } from './managed-dynamic-name.js';
@@ -58,6 +59,8 @@ const WELCOME_EMPTY_ROSTER_CONFIRM_POLLS = 6;
 const WELCOME_MATCH_CARRYOVER_MS = 90_000;
 const DYNAMIC_BAN_POLL_MS = 2_000;
 const DYNAMIC_BAN_LEAVE_CONFIRM_POLLS = 2;
+const TRACKER_JOIN_MAX_QUEUE = 40;
+const TRACKER_JOIN_MAX_WORKERS = 2;
 
 // WARDOGS is most reliable when a single request at a time targets one game
 // server. Background polling, the web dashboard and Discord actions used to race
@@ -207,7 +210,7 @@ function persistManagedServerState(bot, patch) {
   return upsertManagedBot({ id: fresh.id, managedServers: managedServerPatch(fresh, bot._managedServerId, patch) });
 }
 function serverStateTemplate(bot) {
-  return { joinTracker: createManagedJoinTracker(), baselineReady: false, pollInFlight: false, dynamicPollInFlight: false, dynamicNameRotationStartedAt: Date.now(), dynamicNameBlockedUntil: 0, dynamicNameLastAppliedName: '', dynamicNameLastAppliedAtMs: 0, dynamicJoinTracker: createManagedJoinTracker(), dynamicTimer: null, welcomePending: new Set(), welcomeJoinedAt: new Map(), welcomeDelivered: new Set(), welcomeFailed: new Set(), welcomeAttempts: new Map(), welcomeReadyAt: new Map(), welcomeInitialFactionKey: new Map(), welcomeSawPreTeam: new Set(), welcomeTeamChoiceConfirmed: new Set(), welcomeFactionStableKey: new Map(), welcomeFactionStablePolls: new Map(), welcomeValidFactions: [], welcomeMatchSnapshot: null, welcomeInFlight: false, welcomePollInFlight: false, welcomeJoinTracker: createManagedJoinTracker(), welcomeTimer: null, panelMessageId: String(bot?.controlPanelMessageId || ''), panelChannelId: String(bot?.controlPanelMessageChannelId || '') };
+  return { joinTracker: createManagedJoinTracker(), trackerJoinTracker: createManagedJoinTracker(), trackerJoinMatchSnapshot: null, baselineReady: false, pollInFlight: false, dynamicPollInFlight: false, dynamicNameRotationStartedAt: Date.now(), dynamicNameBlockedUntil: 0, dynamicNameLastAppliedName: '', dynamicNameLastAppliedAtMs: 0, dynamicJoinTracker: createManagedJoinTracker(), dynamicTimer: null, welcomePending: new Set(), welcomeJoinedAt: new Map(), welcomeDelivered: new Set(), welcomeFailed: new Set(), welcomeAttempts: new Map(), welcomeReadyAt: new Map(), welcomeInitialFactionKey: new Map(), welcomeSawPreTeam: new Set(), welcomeTeamChoiceConfirmed: new Set(), welcomeFactionStableKey: new Map(), welcomeFactionStablePolls: new Map(), welcomeValidFactions: [], welcomeMatchSnapshot: null, welcomeInFlight: false, welcomePollInFlight: false, welcomeJoinTracker: createManagedJoinTracker(), welcomeTimer: null, trackerJoinQueue: [], trackerJoinQueued: new Set(), trackerJoinActive: 0, trackerJoinStopped: false, panelMessageId: String(bot?.controlPanelMessageId || ''), panelChannelId: String(bot?.controlPanelMessageChannelId || '') };
 }
 function cut(value, max = 100) { return String(value ?? '').slice(0, max); }
 function uiKey(botId, userId) { return `${botId}:${userId}`; }
@@ -2263,6 +2266,80 @@ async function syncManagedLevelCap(bot, state, playerCount) {
   }
 }
 
+// Join announcements use the already-confirmed /v1/players join signal.
+// The HTTPS request is outside the WARDOGS RCON lane and is never awaited by
+// polling, so an unavailable tracker cannot freeze bot management.
+async function deliverTrackerJoin(bot, state, client, player) {
+  const steamId = playerSteamId(player);
+  if (!steamId || state.trackerJoinStopped) return;
+  let stats = null;
+  let trackerError = '';
+  try { stats = await getAutdogsPlayerStats(steamId); }
+  catch (error) { trackerError = String(error?.message || error).slice(0, 220); }
+  // The bot may have been disabled while the external lookup was in flight.
+  const fresh = getManagedBotRuntimeConfig(bot.id);
+  const mode = normalizeTrackerJoinMode(fresh?.trackerJoinMode);
+  if (!fresh?.enabled || !accessActive(fresh) || mode === 'off' || state.trackerJoinStopped) return;
+  if (!state.trackerJoinTracker?.active?.has(steamId)) return; // left before API responded
+  const targets = trackerJoinDestinations(mode);
+  const errors = [];
+  let sent = false;
+  if (targets.ingame) {
+    try {
+      const message = renderTrackerJoinIngame(player, stats);
+      await broadcastManaged(bot, message, { actor: 'autdogs-join' });
+      sent = true;
+    } catch (error) { errors.push(`Ingame: ${String(error?.message || error).slice(0, 160)}`); }
+  }
+  if (targets.discord) {
+    try {
+      if (!client?.isReady?.()) throw new Error('Discord not connected');
+      const channelId = String(bot.alertChannelId || '');
+      if (!validSnowflake(channelId)) throw new Error('Discord alert channel missing');
+      const channel = await client.channels.fetch(channelId);
+      if (!channel?.send) throw new Error('Discord alert channel cannot send messages');
+      await channel.send({
+        content: renderTrackerJoinDiscord(player, stats, bot._managedServerLabel || bot.name),
+        allowedMentions: { parse: [] }
+      });
+      sent = true;
+    } catch (error) { errors.push(`Discord: ${String(error?.message || error).slice(0, 160)}`); }
+  }
+  setServerRuntime(bot, {
+    lastTrackerJoinAt: nowIso(),
+    lastTrackerJoinPlayer: String(player?.name || steamId).slice(0, 80),
+    lastTrackerJoinStatus: sent ? (stats?.known ? 'stats' : 'join-only') : 'failed',
+    lastTrackerJoinError: [trackerError ? `AUTDOGS: ${trackerError}` : '', ...errors].filter(Boolean).join(' · ').slice(0, 300) || null
+  });
+}
+
+function queueTrackerJoins(bot, state, client, joinedPlayers) {
+  if (normalizeTrackerJoinMode(bot.trackerJoinMode) === 'off' || state.trackerJoinStopped) return;
+  if (!Array.isArray(state.trackerJoinQueue)) state.trackerJoinQueue = [];
+  if (!(state.trackerJoinQueued instanceof Set)) state.trackerJoinQueued = new Set();
+  for (const player of joinedPlayers) {
+    const id = playerSteamId(player);
+    if (!id || state.trackerJoinQueued.has(id)) continue;
+    if (state.trackerJoinQueue.length >= TRACKER_JOIN_MAX_QUEUE) {
+      setServerRuntime(bot, { lastTrackerJoinError: `Tracker join queue full (${TRACKER_JOIN_MAX_QUEUE}).` });
+      break;
+    }
+    state.trackerJoinQueued.add(id);
+    state.trackerJoinQueue.push({ id, player });
+  }
+  while (state.trackerJoinQueue.length && state.trackerJoinActive < TRACKER_JOIN_MAX_WORKERS && !state.trackerJoinStopped) {
+    const item = state.trackerJoinQueue.shift();
+    state.trackerJoinActive += 1;
+    void deliverTrackerJoin(bot, state, client, item.player)
+      .catch(error => setServerRuntime(bot, { lastTrackerJoinError: String(error?.message || error).slice(0, 300) }))
+      .finally(() => {
+        state.trackerJoinActive -= 1;
+        state.trackerJoinQueued.delete(item.id);
+        queueTrackerJoins(bot, state, client, []);
+      });
+  }
+}
+
 async function pollPlayers(bot, state, client) {
   // Never allow overlapping poll cycles. Slow Steam/RCON requests must not create
   // a second concurrent detection pass for the same join.
@@ -2335,6 +2412,23 @@ async function pollPlayers(bot, state, client) {
       const id = playerSteamId(player);
       return id && !ignored.has(id) && !dynamicBlocked.has(id);
     });
+    // The join-announcement tracker is independent of ban/detection rules.
+    // Keep its own match-boundary carry-over and longer complete-roster grace
+    // so round transitions do not trigger mass "joined" messages.
+    if (!state.trackerJoinTracker) state.trackerJoinTracker = createManagedJoinTracker();
+    if (status) {
+      const boundary = managedMatchBoundary(state.trackerJoinMatchSnapshot, status);
+      state.trackerJoinMatchSnapshot = boundary.snapshot;
+      if (boundary.changed) markManagedJoinBoundary(state.trackerJoinTracker, { carryoverMs: WELCOME_MATCH_CARRYOVER_MS });
+    }
+    const trackerJoined = managedJoinCandidates(state.trackerJoinTracker, players, 3, {
+      emptyRosterMissingThreshold: WELCOME_EMPTY_ROSTER_CONFIRM_POLLS
+    });
+    // Detached bounded lookups; banned/ignored players get no advertisements.
+    queueTrackerJoins(bot, state, client, trackerJoined.filter(player => {
+      const id = playerSteamId(player);
+      return id && !ignored.has(id) && !dynamicBlocked.has(id);
+    }));
 
     if (!state.baselineReady && state.joinTracker?.initialized) {
       state.baselineReady = true;
@@ -2938,6 +3032,12 @@ async function stopOne(id, keepRuntime = true, { preservePanel = false } = {}) {
     clearInterval(active.timer);
     clearInterval(active.dynamicTimer);
     clearInterval(active.panelTimer);
+    // Cancel queued join announcements for ALL former servers, even if one was
+    // removed in the just-saved configuration.
+    for (const serverState of active.state?.serverStates?.values?.() || []) {
+      serverState.trackerJoinStopped = true;
+      serverState.trackerJoinQueue = [];
+    }
     const stored = getManagedBot(id) || { id };
     const contexts = managedServerContexts(stored);
     for (const ctx of contexts) {
@@ -2946,6 +3046,8 @@ async function stopOne(id, keepRuntime = true, { preservePanel = false } = {}) {
         clearTimeout(serverState.panelRepostTimer);
         clearInterval(serverState.welcomeTimer);
         clearInterval(serverState.dynamicTimer);
+        serverState.trackerJoinStopped = true;
+        serverState.trackerJoinQueue = [];
       }
       // On restart keep the existing Discord message; the new client resumes
       // editing it. Deleting on every restart left channels empty if WARDOGS
