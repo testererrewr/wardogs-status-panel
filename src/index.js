@@ -35,6 +35,7 @@ import { combinedManagedBanList } from './managed-shared-bans.js';
 import { seasonTwoFeedConfig } from './wardogs-feed-mode.js';
 import { normalizeManagedServers, managedServerContext, managedServerContexts, newManagedServerRow } from './managed-servers.js';
 import { readManagedChatPage } from './managed-chat.js';
+import { getAutdogsPlayerStats, trackerSteamId } from './external-player-tracker.js';
 import { wardogsAuthLockedMessage } from './wardogs-auth.js';
 import { createStatusStatsDocx } from './stats-docx.js';
 import { gameDigMeta, gameDigFieldDefs } from './game-catalog.js';
@@ -1137,10 +1138,10 @@ function managedBotForm(req, service, bot) {
     <div class="span2 managed-config-block"><div class="row between"><strong>${tr(lang,'Steam Detection Rules','Steam detection rules')}</strong><button class="button ghost smallbtn" type="button" id="add-managed-rule">+ ${tr(lang,'Regel','Rule')}</button></div><div class="managed-steam-settings"><label>${tr(lang,'Steam Web API Key','Steam Web API key')}<input name="steamWebApiKey" type="password" autocomplete="new-password" placeholder="${bot.steamWebApiKeyEnc?tr(lang,'Leer lassen = unverändert','Leave blank = unchanged'):hasGlobalSteamKey?tr(lang,'Globaler Key ist konfiguriert','Global key is configured'):tr(lang,'Für Steam-Regeln erforderlich','Required for Steam rules')}"></label></div><div id="managed-rules" class="managed-rules" data-lang="${esc(lang)}" data-next-index="${rules.length}">${ruleRows||`<div class="muted small managed-rule-empty">${tr(lang,'Noch keine Detection Rule aktiv.','No detection rule active yet.')}</div>`}</div></div>
     <div class="span2 actions wrap"><button class="button primary" type="submit">${tr(lang,'Speichern','Save')}</button><button class="button ghost" type="submit" formaction="/bot-services/${encodeURIComponent(service.id)}/test">${tr(lang,'Verbindung testen','Test connection')}</button>${bot.enabled?`<button class="button ghost" type="submit" formaction="/managed-bots/${esc(bot.id)}/restart">${tr(lang,'Neu starten','Restart')}</button><button class="button danger" type="submit" formaction="/managed-bots/${esc(bot.id)}/stop">Stop</button>`:`<button class="button success" type="submit" formaction="/managed-bots/${esc(bot.id)}/restart">${tr(lang,'Starten','Start')}</button>`}${bot.enabled?`<button class="button ghost" type="submit" formaction="/managed-bots/${esc(bot.id)}/discord-panel/refresh" formmethod="post" formnovalidate>${tr(lang,'Discord Panel wiederherstellen','Restore Discord panel')}</button>`:''}<span class="badge ${rt.state==='online'?'online':rt.state==='error'?'error':'neutral'}">${esc(rt.state||'stopped')}</span></div>
     ${bot.welcomeWhisperEnabled===true?`<div class="span2 help"><strong>Welcome Watcher:</strong> ${rt.welcomeWatcherLastPollAt?tr(lang,'aktiv','active'):tr(lang,'wartet auf ersten Poll','waiting for first poll')} · ${tr(lang,'Spieler','players')}: ${esc(rt.welcomeWatcherPlayers??'—')} · Queue: ${esc(rt.welcomeWatcherPending??0)} · ${tr(lang,'wartet auf Teamauswahl','waiting for team selection')}: ${esc(rt.welcomeWatcherWaitingForFaction??0)}${rt.lastWelcomeJoinDetectedAt?` · ${tr(lang,'letzter Join erkannt','last join detected')}: ${esc(rt.lastWelcomeJoinDetectedPlayer||'player')} (${esc(new Date(rt.lastWelcomeJoinDetectedAt).toLocaleTimeString(localeCode(lang)))})`:''}${rt.lastWelcomeWhisperAt?` · ${tr(lang,'letzter Whisper','last whisper')}: ${esc(rt.lastWelcomeWhisperPlayer||'player')} (${esc(new Date(rt.lastWelcomeWhisperAt).toLocaleTimeString(localeCode(lang)))})`:''}</div>`:''}
-    ${rt.lastError?`<div class="span2 warning"><strong>Runtime:</strong> ${esc(rt.lastError)}</div>`:''}${rt.lastSteamError?`<div class="span2 warning"><strong>Steam Check:</strong> ${esc(rt.lastSteamError)}</div>`:''}${rt.lastPanelError?`<div class="span2 warning"><strong>Discord Panel:</strong> ${esc(rt.lastPanelError)}</div>`:''}${rt.welcomeWatcherLastPollError?`<div class="span2 warning"><strong>Welcome Watcher:</strong> ${esc(rt.welcomeWatcherLastPollError)}</div>`:''}${rt.lastWelcomeWhisperError?`<div class="span2 warning"><strong>Welcome Whisper:</strong> ${esc(rt.lastWelcomeWhisperError)}</div>`:''}
+    ${rt.lastError?`<div class="span2 warning"><strong>Runtime:</strong> ${esc(rt.lastError)}</div>`:''}${rt.lastSteamError?`<div class="span2 warning"><strong>Steam Check:</strong> ${esc(rt.lastSteamError)}</div>`:''}${rt.lastPanelError?`<div class="span2 warning"><strong>Discord Panel:</strong> ${esc(rt.lastPanelError)}</div>`:''}${Object.values(rt.servers||{}).filter(row=>row.lastPanelStatusError).map(row=>`<div class="span2 warning"><strong>WARDOGS API · ${esc(row.label||row.serverId||'Server')}:</strong> ${esc(row.lastPanelStatusError)}</div>`).join('')}${rt.welcomeWatcherLastPollError?`<div class="span2 warning"><strong>Welcome Watcher:</strong> ${esc(rt.welcomeWatcherLastPollError)}</div>`:''}${rt.lastWelcomeWhisperError?`<div class="span2 warning"><strong>Welcome Whisper:</strong> ${esc(rt.lastWelcomeWhisperError)}</div>`:''}
   </form>
   <section class="panel managed-config-block"><div class="row between"><strong>${tr(lang,'Config Export / Import','Config export / import')}</strong><a class="button ghost smallbtn" href="/managed-bots/${esc(bot.id)}/config/export">${tr(lang,'Config exportieren','Export config')}</a></div><form method="post" enctype="multipart/form-data" action="/managed-bots/${esc(bot.id)}/config/import" class="managed-add-row"><input type="hidden" name="_csrf" value="${esc(csrf(req))}"><input type="file" name="config" accept="application/json,.json" required><button class="button ghost smallbtn">${tr(lang,'Config importieren','Import config')}</button></form></section>
-  <script src="/managed.js?v=3.12.69" defer></script>`;
+  <script src="/managed.js?v=3.12.71" defer></script>`;
 }
 
 
@@ -1422,6 +1423,31 @@ function managedAuditLogPanel(req, bot) {
 }
 
 
+function externalTrackerPanel(req, bot) {
+  const action=`/managed-bots/${encodeURIComponent(bot.id)}/tracker/autdogs`;
+  return `<section class="panel"><div class="row between wrap"><div><span class="eyebrow">${l(req,'Externe Spielerstatistiken','External player stats')}</span><h2>AUTDOGS Tracker</h2><p class="muted small">${l(req,'Spielerwerte eines externen Trackers; nicht mit den lokalen WARDOGS-Stats zusammengeführt. Nur bei Suche wird die AUTDOGS-API angefragt.','Player data from an external tracker, not merged with local WARDOGS stats. AUTDOGS API is only contacted after a search.')}</p></div></div>
+  <form action="${action}" method="get" class="actions wrap"><label class="sr-only" for="autdogs-steam-id">SteamID64</label><input id="autdogs-steam-id" name="steamId" required inputmode="numeric" pattern="[0-9]{17}" maxlength="17" placeholder="SteamID64 (17 Ziffern)"><button class="button primary">${l(req,'Spieler bei AUTDOGS suchen','Find player on AUTDOGS')}</button></form></section>`;
+}
+function externalStatsNumber(value) { return value === null || value === undefined ? '—' : Number(value).toLocaleString('de-DE'); }
+function externalStatsDuration(ms) { return ms === null || ms === undefined ? '—' : `${(ms/3_600_000).toLocaleString('de-DE',{maximumFractionDigits:2})} h`; }
+function externalTrackerResults(req, row) {
+  if (!row.known) return `<div class="panel warning"><strong>${l(req,'Bei AUTDOGS nicht gefunden','Not found on AUTDOGS')}</strong><p>${l(req,'Der Tracker hat keine Daten zu dieser SteamID64. Das bedeutet nicht, dass der Spieler auf deinem Gameserver unbekannt ist.','The tracker has no data for this SteamID64. This does not mean the player is unknown on your game server.')}</p></div>`;
+  const columns=[['Lifetime',row.lifetime], [row.month.key?`Monat ${row.month.key}`:'Monat / Month',row.month], [row.season.name||'Season',row.season]];
+  const cells=[
+    [l(req,'Kills','Kills'),'kills',externalStatsNumber],
+    [l(req,'Tode','Deaths'),'deaths',externalStatsNumber],
+    ['K/D','kd',(value)=>value],
+    [l(req,'Headshots','Headshots'),'headshots',externalStatsNumber],
+    [l(req,'Headshot-Rate','Headshot rate'),'headshotRate',v=>v===null||v===undefined?'—':`${(v<=1?v*100:v).toLocaleString('de-DE',{maximumFractionDigits:1})} %`],
+    [l(req,'Spielzeit','Playtime'),'playMs',externalStatsDuration],
+    [l(req,'Runden','Rounds'),'rounds',externalStatsNumber],
+    ['Cash','cash',externalStatsNumber]
+  ];
+  const rows=cells.map(([label,key,format])=>`<tr><th>${esc(label)}</th>${columns.map(([,stats])=>{let value=stats[key];if(key==='kd')value=stats.deaths===null||stats.kills===null?'—':(stats.deaths===0?stats.kills.toLocaleString('de-DE'): (stats.kills/stats.deaths).toLocaleString('de-DE',{maximumFractionDigits:2}));return `<td>${esc(format(value))}</td>`;}).join('')}</tr>`).join('');
+  const last=row.lastSeen===null?'—':new Date(row.lastSeen).toLocaleString(localeCode(langOf(req)));
+  return `<section class="panel"><div class="row between wrap"><div><span class="eyebrow">AUTDOGS · ${l(req,'externe Quelle','external source')}</span><h2>${esc(row.name)}</h2><p>${esc(row.steamId)} ${row.rank?`· ${esc(row.rank)}`:''}</p><p class="muted small">${l(req,'Zuletzt gesehen','Last seen')}: ${esc(last)}</p></div><a class="button ghost" target="_blank" rel="noopener noreferrer" href="${esc(row.profileUrl)}">${l(req,'AUTDOGS-Profil öffnen','Open AUTDOGS profile')}</a></div><div class="tablewrap"><table><thead><tr><th>${l(req,'Statistik','Statistic')}</th>${columns.map(([name])=>`<th>${esc(name)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div><p class="muted small">${l(req,'AUTDOGS-Statistiken sind unabhängig von den WARDOGS-Server- und lokalen Stats-Daten.','AUTDOGS statistics are independent from WARDOGS server and locally collected stats.')}</p></section>`;
+}
+
 function managedOperationsPanel(req, bot, live) {
   const lang=langOf(req), token=esc(csrf(req));
   if(!bot.wardogsBaseUrl||!bot.wardogsSecretEnc)return `<div class="panel empty">${l(req,'Speichere zuerst WARDOGS URL und RCON-Passwort, danach erscheinen die Live-Management-Funktionen.','Save the WARDOGS URL and RCON password first, then the live management tools will appear.')}</div>`;
@@ -1449,6 +1475,7 @@ function managedOperationsPanel(req, bot, live) {
       <button class="button danger smallbtn" type="button" data-open-managed-ban data-steam-id="${esc(steam)}" data-player-name="${esc(name)}">Ban</button>
       ${supports('POST','/v1/players/{steamId}/kill')?`<form method="post" action="/managed-bots/${esc(bot.id)}/player/kill" onsubmit="return confirm('${l(req,'Spieler töten/respawnen?','Kill/respawn this player?')}')"><input type="hidden" name="_csrf" value="${token}"><input type="hidden" name="steamId" value="${esc(steam)}"><button class="button ghost smallbtn">Kill</button></form>`:''}
       ${supports('PATCH','/v1/players/{steamId}')&&factions.length?`<form method="post" action="/managed-bots/${esc(bot.id)}/player/faction"><input type="hidden" name="_csrf" value="${token}"><input type="hidden" name="steamId" value="${esc(steam)}"><select name="faction" required><option value="">${l(req,'Team wählen…','Choose team…')}</option>${factions.map((team)=>`<option value="${esc(team)}" ${team===faction?'selected':''}>${esc(team)}</option>`).join('')}</select><button class="button ghost smallbtn">${l(req,'Team setzen','Set team')}</button></form>`:''}
+      <a class="button ghost smallbtn" target="_blank" rel="noopener noreferrer" href="/managed-bots/${encodeURIComponent(bot._managedParentBotId||bot.id)}/tracker/autdogs?steamId=${encodeURIComponent(steam)}">AUTDOGS Stats</a>
       <a class="button ghost smallbtn" target="_blank" rel="noopener" href="https://steamcommunity.com/profiles/${esc(steam)}">Steam</a>
     </div>`:'';
     const searchKey=`${name} ${steam||''}`.toLowerCase();
@@ -1596,7 +1623,7 @@ function managedEmbeddedPage(req,res, body, { autoRefreshSeconds=0 } = {}) {
   // All mutation forms navigate the top-level panel after their CSRF-checked POST.
   allowSameOriginManagedFrame(res);
   res.set('Cache-Control','private, no-store');
-  return res.send(`<!doctype html><html lang="${esc(langOf(req))}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css?v=3.12.69"><style>html,body{background:transparent;min-height:0}body{display:block;padding:0 2px 20px}.managed-live{margin:0}</style></head><body data-refresh-seconds="${Number(autoRefreshSeconds)||0}">${body}${autoRefreshSeconds?`<p class="muted small" data-managed-auto-refresh>Auto-refresh</p><script src="/managed-live-refresh.js?v=3.12.69" defer></script>`:''}<script src="/managed.js?v=3.12.69" defer></script><script>document.addEventListener('DOMContentLoaded',()=>{for(const f of document.querySelectorAll('form'))f.target='_top';for(const a of document.querySelectorAll('a[href^="/bot-services/"]')){if(!a.hasAttribute('data-iframe-refresh'))a.target='_top';}});</script></body></html>`);
+  return res.send(`<!doctype html><html lang="${esc(langOf(req))}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css?v=3.12.71"><style>html,body{background:transparent;min-height:0}body{display:block;padding:0 2px 20px}.managed-live{margin:0}</style></head><body data-refresh-seconds="${Number(autoRefreshSeconds)||0}">${body}${autoRefreshSeconds?`<p class="muted small" data-managed-auto-refresh>Auto-refresh</p><script src="/managed-live-refresh.js?v=3.12.71" defer></script>`:''}<script src="/managed.js?v=3.12.71" defer></script><script>document.addEventListener('DOMContentLoaded',()=>{for(const f of document.querySelectorAll('form'))f.target='_top';for(const a of document.querySelectorAll('a[href^="/bot-services/"]')){if(!a.hasAttribute('data-iframe-refresh'))a.target='_top';}});</script></body></html>`);
 }
 
 app.get('/bot-services/:id/live', requireLogin, async(req,res)=>{
@@ -1640,6 +1667,25 @@ app.get('/bot-services/:id/stats', requireLogin, (req,res)=>{
   return managedEmbeddedPage(req,res,service.id===PLAYTIME_SERVICE_ID?playtimeStatsPanel(req,bot):killStatsPanel(req,bot));
 });
 
+app.get('/managed-bots/:id/tracker/autdogs', requireLogin, rateLimit({windowMs:60_000,limit:30}), async(req,res)=>{
+  const user=currentUser(req),bot=getManagedBot(String(req.params.id||''));
+  if(!bot||bot.serviceId!=='wardogs-warning-bot'||!(user.role==='admin'||bot.ownerDiscordId===user.discordId||(Array.isArray(bot.sharedPanelUserIds)&&bot.sharedPanelUserIds.includes(user.discordId))))return res.status(404).send('Not found');
+  if(!managedAccessActive(bot)&&user.role!=='admin')return res.status(403).send('Access expired');
+  res.setHeader('Cache-Control','private, no-store');
+  const query=String(req.query.steamId||'').trim();
+  const back=managedManageUrl(bot.serviceId,bot.id);
+  const header=`<div class="pagehead"><div><span class="eyebrow">WARDOGS Management Bot</span><h1>${l(req,'Externe Spielerstatistiken','External player stats')}</h1><p class="muted small">${l(req,'Quelle: AUTDOGS. Kein WARDOGS-RCON-Zugriff für diese Abfrage.','Source: AUTDOGS. No WARDOGS RCON request is made for this lookup.')}</p></div><a class="button ghost" href="${esc(back)}">${l(req,'Zurück zum Management','Back to management')}</a></div>`;
+  if(!query)return render(req,res,'AUTDOGS Tracker',header+externalTrackerPanel(req,bot));
+  if(!trackerSteamId(query))return render(req,res,'AUTDOGS Tracker',header+externalTrackerPanel(req,bot)+`<div class="panel warning">${l(req,'Ungültige SteamID64. Bitte 17 Ziffern angeben.','Invalid SteamID64. Please enter 17 digits.')}</div>`);
+  try{
+    const stats=await getAutdogsPlayerStats(query);
+    return render(req,res,'AUTDOGS Tracker',header+externalTrackerPanel(req,bot)+externalTrackerResults(req,stats));
+  }catch(error){
+    const message=String(error?.message||error).slice(0,250);
+    return render(req,res,'AUTDOGS Tracker',header+externalTrackerPanel(req,bot)+`<div class="panel warning"><strong>AUTDOGS API</strong><p>${esc(message)}</p><p class="muted small">${l(req,'Die externe API konnte nicht abgefragt werden. WARDOGS und die lokalen Stats bleiben unabhängig davon verfügbar.','The external API could not be queried. WARDOGS and local stats remain independent.')}</p></div>`);
+  }
+});
+
 app.get('/bot-services/:id/manage', requireLogin, async(req,res)=>{
   const service=getBotService(req.params.id),user=currentUser(req); if(!supportedManagedService(service))return res.status(404).send('Service not found');
   const bots=listManagedBotConfigsAccessibleToUserService(user.discordId,service.id),subscriptions=listPaypalServiceSubscriptionsForUser(user.discordId,service.id);
@@ -1674,7 +1720,7 @@ app.get('/bot-services/:id/manage', requireLogin, async(req,res)=>{
   const serverTabs=managementServers.length?`<section class="panel"><div class="row between wrap"><div><span class="eyebrow">${l(req,'Gameserver auswählen','Choose game server')}</span><h2>${esc(selectedServer?._managedServerLabel||'Server')}</h2></div><div class="actions wrap">${managementServers.map((row)=>`<a class="button ${String(row.id)===String(selectedServer?._managedServerId)?'primary':'ghost'} smallbtn" href="${esc(managedManageUrl(service.id,selected.id))}&server=${encodeURIComponent(row.id)}">${esc(row.label)}</a>`).join('')}</div></div></section>`:'';
   const freshParent=getManagedBot(selected.id)||selected;
   const freshSelected=selectedServer?managedServerContext(freshParent,selectedServer._managedServerId):null;
-  render(req,res,service.nameDe||service.nameEn,`<div class="pagehead"><div><h1>${esc(selected.name||service.nameDe||service.nameEn)}</h1></div><a class="button ghost" href="/bot-services">${l(req,'Zurück','Back')}</a></div>${overview}${authLockHtml}<section class="account-grid">${subHtml}<article class="panel"><span class="eyebrow">Auto-Ban</span><h2>${selected.autoBanEnabled?l(req,'AKTIV','ENABLED'):l(req,'AUS','OFF')}</h2><p>${l(req,'Auto-Ban ist standardmäßig AUS und muss ausdrücklich aktiviert werden.','Auto-ban is OFF by default and must be explicitly enabled.')}</p></article></section>${panelUsersHtml}${managedBotForm(req,service,freshParent)}${managedBanSyncPanel(req,freshParent)}${managedIgnoredPlayersPanel(req,freshParent)}${serverTabs}${freshSelected?managedLazyFrame(req,`/bot-services/${encodeURIComponent(service.id)}/live?bot=${encodeURIComponent(selected.id)}&server=${encodeURIComponent(freshSelected._managedServerId||'')}`,l(req,'Live Server Management','Live server management')):''}${freshSelected?managedChatHistoryPanel(req,freshSelected):''}${freshSelected?managedLazyFrame(req,`/bot-services/${encodeURIComponent(service.id)}/feed?bot=${encodeURIComponent(selected.id)}&server=${encodeURIComponent(freshSelected._managedServerId||'')}`,l(req,'Moderation Killfeed','Moderation killfeed')):''}${managedAuditLogPanel(req,freshParent)}${deleteHtml}${managedChatModalHtml(req,freshParent,freshSelected)}`);
+  render(req,res,service.nameDe||service.nameEn,`<div class="pagehead"><div><h1>${esc(selected.name||service.nameDe||service.nameEn)}</h1></div><a class="button ghost" href="/bot-services">${l(req,'Zurück','Back')}</a></div>${overview}${authLockHtml}<section class="account-grid">${subHtml}<article class="panel"><span class="eyebrow">Auto-Ban</span><h2>${selected.autoBanEnabled?l(req,'AKTIV','ENABLED'):l(req,'AUS','OFF')}</h2><p>${l(req,'Auto-Ban ist standardmäßig AUS und muss ausdrücklich aktiviert werden.','Auto-ban is OFF by default and must be explicitly enabled.')}</p></article></section>${panelUsersHtml}${managedBotForm(req,service,freshParent)}${managedBanSyncPanel(req,freshParent)}${managedIgnoredPlayersPanel(req,freshParent)}${externalTrackerPanel(req,freshParent)}${serverTabs}${freshSelected?managedLazyFrame(req,`/bot-services/${encodeURIComponent(service.id)}/live?bot=${encodeURIComponent(selected.id)}&server=${encodeURIComponent(freshSelected._managedServerId||'')}`,l(req,'Live Server Management','Live server management')):''}${freshSelected?managedChatHistoryPanel(req,freshSelected):''}${freshSelected?managedLazyFrame(req,`/bot-services/${encodeURIComponent(service.id)}/feed?bot=${encodeURIComponent(selected.id)}&server=${encodeURIComponent(freshSelected._managedServerId||'')}`,l(req,'Moderation Killfeed','Moderation killfeed')):''}${managedAuditLogPanel(req,freshParent)}${deleteHtml}${managedChatModalHtml(req,freshParent,freshSelected)}`);
 });
 
 app.post('/bot-services/:id/instances/:botId/delete', requireLogin, checkCsrf, rateLimit({windowMs:60_000,limit:5}), async(req,res)=>{
@@ -2778,7 +2824,7 @@ app.get('/custom-bots', requireLogin, (req, res) => {
   });
   const canUpload=ownCount<limit;
   const quota=u.role==='admin'?tr(lang,'Admin: unbegrenzt','Admin: unlimited'):limit>0?`${ownCount}/${limit} ${tr(lang,'Upload-Slots','upload slots')}`:tr(lang,'Custom-Bot-Uploads nicht freigeschaltet','Custom bot uploads are not enabled');
-  render(req,res,'Custom Bots',`<div class="pagehead"><div><h1>Custom Bots</h1><p>${esc(quota)} · ${tr(lang,'Node.js/Python Uploads laufen isoliert','Node.js/Python uploads run in isolated containers')}</p></div>${canUpload?`<a class="button primary" href="/custom-bots/new">+ ${tr(lang,'Bot hochladen','Upload bot')}</a>`:''}</div>${limit===0&&u.role!=='admin'?`<div class="panel warning">${tr(lang,'Ein Admin muss deinen Account zuerst für Custom-Bot-Uploads freischalten.','An admin must enable custom bot uploads for your account first.')}</div>`:''}<section class="grid">${rows.join('')||`<div class="empty panel">${tr(lang,'Keine Custom Bots.','No custom bots.')}</div>`}</section><script defer src="/custom-bots-status.js?v=3.12.69"></script>`);
+  render(req,res,'Custom Bots',`<div class="pagehead"><div><h1>Custom Bots</h1><p>${esc(quota)} · ${tr(lang,'Node.js/Python Uploads laufen isoliert','Node.js/Python uploads run in isolated containers')}</p></div>${canUpload?`<a class="button primary" href="/custom-bots/new">+ ${tr(lang,'Bot hochladen','Upload bot')}</a>`:''}</div>${limit===0&&u.role!=='admin'?`<div class="panel warning">${tr(lang,'Ein Admin muss deinen Account zuerst für Custom-Bot-Uploads freischalten.','An admin must enable custom bot uploads for your account first.')}</div>`:''}<section class="grid">${rows.join('')||`<div class="empty panel">${tr(lang,'Keine Custom Bots.','No custom bots.')}</div>`}</section><script defer src="/custom-bots-status.js?v=3.12.71"></script>`);
 });
 
 app.get('/custom-bots/statuses', requireLogin, async (req, res) => {

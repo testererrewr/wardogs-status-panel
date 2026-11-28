@@ -67,8 +67,10 @@ async function queryWardogs(server) {
   const url = `${baseUrl(cfg.baseUrl)}/v1/status`;
   const secret = secretValue(server);
   const data = await safeJson(url, { headers: { Authorization: `Bearer ${secret}` } }, Boolean(server.allowPrivateTarget));
-  const current = num(data?.players?.current);
-  const max = num(data?.players?.max);
+  // WARDOGS status variants in the wild use playerCount/playersOnline and
+  // maxPlayers/playerLimit, just like the management panel already accepts.
+  const current = num(data?.players?.current ?? data?.playerCount ?? data?.playersOnline);
+  const max = num(data?.players?.max ?? data?.maxPlayers ?? data?.playerLimit);
   if (!Number.isFinite(current) || !Number.isFinite(max)) throw new Error('WARDOGS-Antwort enthält keine gültige Spielerzahl');
   const factionScores = Array.isArray(data?.factionScores)
     ? data.factionScores.map((item) => ({ name: String(item?.name || '').trim(), score: num(item?.score, 0) })).filter((item) => item.name)
@@ -79,7 +81,7 @@ async function queryWardogs(server) {
     ? `${first.name} ${first.score} – ${second.score} ${second.name}`
     : factionScores.length ? factionScores.map((item) => `${item.name} ${item.score}`).join(' · ') : '';
   return {
-    current, max, map: data.map || '', serverName: data.serverName || '', ping: null, game: 'WARDOGS',
+    current, max, map: data.map || data.mapName || '', serverName: data.serverName || data.name || '', ping: null, game: 'WARDOGS',
     factionScores, score, team1: first.name, score1: first.score, team2: second.name, score2: second.score
   };
 }

@@ -76,7 +76,24 @@ function pinnedLookup(addresses) {
 }
 
 export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET', headers = {}, body, timeoutMs = 8000, maxBytes = 1024 * 1024 } = {}) {
-  const { url, addresses } = await resolveSafeUrl(rawUrl, { allowPrivate });
+  // End-to-end deadline starts BEFORE DNS resolution. req.setTimeout alone
+  // does not cover DNS and TCP connection setup; a dead RCON endpoint could
+  // otherwise leave both the Stats and Management bots stuck at "connected".
+  const deadlineMs = Math.max(200, Math.min(30000, Number(timeoutMs) || 8000));
+  const startedAt = Date.now();
+  const timeoutError = (phase) => Object.assign(
+    new Error(`WARDOGS/API HTTP timeout during ${phase} (${deadlineMs} ms)`),
+    { code: 'ETIMEDOUT' }
+  );
+  let dnsTimer;
+  let target;
+  try {
+    target = await Promise.race([
+      resolveSafeUrl(rawUrl, { allowPrivate }),
+      new Promise((_, reject) => { dnsTimer = setTimeout(() => reject(timeoutError('DNS / target resolution')), deadlineMs); })
+    ]);
+  } finally { clearTimeout(dnsTimer); }
+  const { url, addresses } = target;
   const transport = url.protocol === 'https:' ? https : http;
   const requestHeaders = { 'Accept-Encoding': 'identity', ...headers };
   const requestMethod = String(method || 'GET').toUpperCase();
@@ -102,9 +119,19 @@ export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET
   }
 
   async function once() {
+    // Retries share the same absolute deadline and cannot hang beyond it.
+    const remainingMs = deadlineMs - (Date.now() - startedAt);
+    if (remainingMs <= 0) throw timeoutError('request / connect');
     return await new Promise((resolve, reject) => {
       let settled = false;
-      const finishReject = (error) => { if (!settled) { settled = true; reject(error); } };
+      let watchdog;
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        if (error) reject(error);
+        else resolve(result);
+      };
       const req = transport.request({
         protocol: url.protocol,
         hostname: url.hostname,
@@ -113,10 +140,7 @@ export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET
         method: requestMethod,
         headers: requestHeaders,
         lookup: pinnedLookup(addresses),
-        // Polling endpoints do not benefit from a pooled keep-alive socket. A
-        // fresh socket avoids reusing a peer-closed connection, which surfaced
-        // as intermittent `socket hang up`/ECONNRESET after the hardened HTTP
-        // transport was introduced.
+        // Keep each connection independent; never reuse a stale RCON socket.
         agent: false,
         servername: url.hostname
       }, (res) => {
@@ -126,28 +150,28 @@ export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET
           if (settled) return;
           total += chunk.length;
           if (total > maxBytes) {
-            settled = true;
+            finish(new Error(`HTTP Antwort ist größer als ${Math.ceil(maxBytes / 1024)} KB`));
             req.destroy();
             res.destroy();
-            reject(new Error(`HTTP Antwort ist größer als ${Math.ceil(maxBytes / 1024)} KB`));
             return;
           }
           chunks.push(chunk);
         });
-        res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          resolve({
-            status: Number(res.statusCode || 0),
-            ok: Number(res.statusCode || 0) >= 200 && Number(res.statusCode || 0) < 300,
-            headers: res.headers,
-            text: Buffer.concat(chunks).toString('utf8')
-          });
-        });
-        res.on('error', finishReject);
+        res.on('end', () => finish(null, {
+          status: Number(res.statusCode || 0),
+          ok: Number(res.statusCode || 0) >= 200 && Number(res.statusCode || 0) < 300,
+          headers: res.headers,
+          text: Buffer.concat(chunks).toString('utf8')
+        }));
+        res.on('error', (error) => finish(error));
       });
-      req.setTimeout(timeoutMs, () => req.destroy(Object.assign(new Error('HTTP request timed out'), { code: 'ETIMEDOUT' })));
-      req.on('error', finishReject);
+      // Wall-clock watchdog covers TCP handshake, TLS handshake and response.
+      watchdog = setTimeout(() => {
+        finish(timeoutError('request / connect'));
+        req.destroy();
+      }, remainingMs);
+      req.setTimeout(remainingMs, () => req.destroy(timeoutError('response inactivity')));
+      req.on('error', (error) => finish(error));
       if (requestBody !== null) req.write(requestBody);
       req.end();
     });

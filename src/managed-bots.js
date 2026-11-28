@@ -14,6 +14,7 @@ import {
 } from 'discord.js';
 import { decryptSecret } from './crypto.js';
 import { safeHttpText } from './target-safety.js';
+import { getAutdogsPlayerStats } from './external-player-tracker.js';
 import { factionMatches, normalizeSteamId64, playerFaction, playerHasPlayableFaction, playerSteamId, playerWardogsApiId, wardogsPlayerRows , wardogsReportedPlayerCount } from './wardogs-players.js';
 import { createManagedJoinTracker, managedJoinCandidates, managedMatchBoundary, markManagedJoinBoundary, managedWelcomeFailed, managedWelcomeSucceeded, managedWelcomeTargets, renderManagedWelcomeMessage } from './managed-welcome.js';
 import { desiredDynamicServerName } from './managed-dynamic-name.js';
@@ -22,7 +23,7 @@ import { appendManagedChat } from './managed-chat.js';
 import { levelCapDecision, patchMaxPlayerLevel, configMaxPlayerLevel, UNLIMITED_LEVEL_CANDIDATES } from './managed-level-policy.js';
 import { normalizeManagedBans } from './managed-ban-list.js';
 import { discordPanelMessageMissing } from './managed-panel-recovery.js';
-import { managementPanelSummary } from './managed-panel-snapshot.js';
+import { managementPanelSummary, publicWardogsConnectionError } from './managed-panel-snapshot.js';
 import { sharedServerBanRows, hasPermanentManagedBan, mergeSharedServerBans, removeSharedServerBan, combinedManagedBanList, sharedBanActionTargets } from './managed-shared-bans.js';
 export { normalizeSteamId64 } from './wardogs-players.js';
 export { createManagedJoinTracker, managedJoinCandidates, managedMatchBoundary, markManagedJoinBoundary, managedWelcomeFailed, managedWelcomeSucceeded, managedWelcomeTargets, renderManagedWelcomeMessage } from './managed-welcome.js';
@@ -2007,14 +2008,20 @@ async function controlPanelPayload(bot) {
   // independently by pollPlayers and the panel uses its latest cached snapshot.
   const recent = cachedRoster(bot, 180_000);
   const summary = managementPanelSummary(recent?.status || null, recent?.players ?? null, bot?._managedServerLabel || 'WARDOGS');
+  const serverKey = serverRuntimeKey(bot);
+  const serverInfo = runtime.get(String(bot?.id || ''))?.servers?.[serverKey] || {};
+  const apiProblem = recent?.status ? '' : publicWardogsConnectionError(serverInfo.lastPanelStatusError);
+  // A partial but valid roster is still useful if /v1/status alone is down.
+  const hasListedPlayers = wardogsPlayerRows(recent?.players ?? null).length > 0;
   const embed = new EmbedBuilder()
     .setTitle('WARDOGS Management Panel')
     .setDescription('Manage the server from Discord. Every action is checked against the permissions configured in the web panel.')
     .addFields(
       { name: 'Server', value: cut(summary.server, 1024), inline: true },
       { name: 'Map', value: cut(summary.map, 1024), inline: true },
-      { name: 'Players', value: summary.players, inline: true },
+      { name: 'Players', value: apiProblem && !hasListedPlayers ? 'Status-API nicht erreichbar / —' : summary.players, inline: true },
       { name: 'Scores', value: cut(summary.scores, 1024), inline: false },
+      ...(apiProblem ? [{ name: 'WARDOGS API', value: apiProblem, inline: false }] : []),
       { name: 'Auto-Ban', value: bot.autoBanEnabled === true ? 'ON' : 'OFF', inline: true },
       { name: 'Auto-Announcements', value: bot.announcementEnabled === true ? 'ON' : 'OFF', inline: true }
     )
@@ -2482,7 +2489,8 @@ async function playerControl(bot, steamId) {
         new ButtonBuilder().setLabel('Steam').setStyle(ButtonStyle.Link).setURL(`https://steamcommunity.com/profiles/${steamId}`)
       ),
       new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`wd:pteam:${bot.id}:${steamId}`).setLabel('Set Team').setStyle(ButtonStyle.Primary)
+        new ButtonBuilder().setCustomId(`wd:pteam:${bot.id}:${steamId}`).setLabel('Set Team').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(`wd:ptracker:${bot.id}:${steamId}`).setLabel('AUTDOGS Stats').setStyle(ButtonStyle.Secondary)
       )
     ],
     ephemeral: true
@@ -2703,6 +2711,34 @@ async function handleButton(interaction, client, state) {
       }
       await ensureControlPanel(bot, client, serverState);
       await interaction.reply({ content: 'Management panel refreshed (latest available server snapshot).', ephemeral: true }); return true;
+    }
+    if (action === 'ptracker') {
+      // External read-only player stats. It never changes bans or server state
+      // and does not depend on the WARDOGS API being online.
+      const bot = interactionBot(interaction, botId, 'view'); if (!bot) return true;
+      const steamId = parts[3]; if (!validSteamId(steamId)) throw new Error('Invalid SteamID64');
+      await interaction.deferReply({ ephemeral: true });
+      let stats;
+      try { stats = await getAutdogsPlayerStats(steamId); }
+      catch (error) { await interaction.editReply(`AUTDOGS tracker unavailable: ${cut(error?.message || error, 220)}`); return true; }
+      if (!stats.known) {
+        await interaction.editReply(`AUTDOGS has no stats for ${steamId}. This does not affect WARDOGS player data.`);
+        return true;
+      }
+      const value=(v)=>v===null||v===undefined?'—':String(v);
+      const line=(p)=>`Kills: ${value(p.kills)} · Deaths: ${value(p.deaths)} · Headshots: ${value(p.headshots)}\nRounds: ${value(p.rounds)} · Playtime: ${p.playMs===null?'—':(p.playMs/3600000).toFixed(2)+' h'}`;
+      const embed = new EmbedBuilder()
+        .setTitle(cut(`AUTDOGS · ${stats.name}`, 256))
+        .setURL(stats.profileUrl)
+        .setDescription(`SteamID64: ${steamId}${stats.rank?'\nRank: '+cut(stats.rank,70):''}`)
+        .addFields(
+          { name: 'Lifetime', value: line(stats.lifetime) },
+          { name: stats.month.key?`Month ${stats.month.key}`:'Month', value: line(stats.month) },
+          { name: cut(stats.season.name || 'Season',256), value: line(stats.season) }
+        )
+        .setFooter({ text: 'External AUTDOGS stats · independent from WARDOGS server data' });
+      await interaction.editReply({ embeds: [embed] });
+      return true;
     }
     if (['pkick','pban','pwhisper','pkill','pteam'].includes(action)) {
       const steamId = parts[3]; if (!validSteamId(steamId)) throw new Error('Invalid SteamID64');
