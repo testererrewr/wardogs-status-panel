@@ -652,23 +652,8 @@ Die Management-Ansicht aktualisiert sich separat im laufenden Panel. Die BOT-Ges
 End-to-end HTTP request deadlines (including DNS/TCP/TLS), per-server Management status errors, safe Discord error indicators and additional player-count response formats for WARDOGS Stats Bots. See [UPDATE-v3.12.70.md](UPDATE-v3.12.70.md).
 
 
-### Externer Spielertracker im WARDOGS Management-Bot (v3.12.71)
+### Persönliche AUTDOGS-Begrüßung (v3.12.73)
 
-- **AUTDOGS**: Öffentliche Spielerstatistiken über `https://autdogs.at/api/stats/{SteamID64}`.
-- Unter **Bot Services → Management Bot** gibt es eine SteamID64-Suche; jede Live-Spielerzeile bietet **AUTDOGS Stats**.
-- Im Discord-Management-Panel: **Players → Spieler auswählen → AUTDOGS Stats** (ephemere/private Antwort).
-- Gesamt-, Monats- und Saisonwerte werden einzeln angezeigt; es erfolgt **keine** Zusammenführung mit WARDOGS/Stats-Bot-Daten oder Nutzung für Bans.
-- Nur bei aktivem Benutzeraufruf wird das externe System abgefragt. Timeout 4 s, kleine 45-s-In-Memory-Cache, maximal 64 KiB Antwort, fester öffentlicher HTTPS-Host.
-- Datenweitergabe: Bei einer Suche wird die angegebene SteamID64 an AUTDOGS gesendet.
-- Andere Tracker erfordern eigene dokumentierte API-Endpunkte und Schemas.
+Unter **Management Bot → Konfiguration → AUTDOGS-Spielerstatistiken bei Join**: Aus oder Ingame (nur der Spieler). Alte Ingame-/Both-Einstellungen werden privat weitergeführt; Discord-only wird deaktiviert. Der Bot wartet 18 Sekunden nach erkanntem Join, prüft die Anwesenheit, ruft die API einmal mit SteamID64, Name und Serverlabel ab und sendet das dokumentierte `greeting` unverändert (max. 256 Zeichen) per RCON-Spielernachricht. Bei Fehlern wird kein Statistiktext erfunden oder öffentlich ausgegeben. Keine Speicherung, kein Cache, keine Admin-Suche/Discord-Statistiken. Alte öffentliche Nachrichten und historische Audit-Einträge werden nicht rückwirkend gelöscht. Eine erneute Begrüßung erfordert ungefähr 10 Minuten bestätigte Abwesenheit. Die bisherige normale Welcome-Whisper-Funktion bleibt separat.
 
-### AUTDOGS-Join-Nachricht (v3.12.72)
-
-Im WARDOGS Management Bot unter **Konfiguration → AUTDOGS-Spielerstatistiken bei Join** kannst du getrennt von Welcome-Whispers wählen: **Aus** (Standard für bestehende Bots), **Ingame für alle**, **Discord im Alert-Channel des jeweiligen Gameservers** oder **beides**.
-
-Bei einem bestätigten neuen Join liest der Bot die SteamID64 aus der WARDOGS-Spielerliste und fragt `https://autdogs.at/api/stats/{steamId}` ab. Die Daten werden ausschließlich auf Join angefragt, mit einem 4-Sekunden-Limit und kurzem Cache. Angezeigt werden insbesondere Rang, Kills, Tode, K/D, Headshots und Spielzeit; Discord erhält zusätzlich Monats-/Saisonwerte und den AUTDOGS-Profil-Link. Bei einer nicht erreichbaren API oder einem Spieler ohne Tracker-Daten wird eine allgemeine Join-Nachricht ohne erfundene Stats gesendet.
-
-Die Join-Erkennung verwendet eine getrennte Spieler-Sitzungsprüfung und erkennt Map-/Rundenwechsel, damit ein zeitweise leerer Spielerabruf nicht zu massenhaft falschen Join-Nachrichten führt. Sie wird nicht beim ersten Startsnapshot für schon anwesende Spieler ausgelöst. API-Abfragen laufen mit höchstens zwei parallelen Workern und einer begrenzten Warteschlange und blockieren die WARDOGS-Statusabfragen nicht. Die AUTDOGS-Daten werden nicht mit lokalen WARDOGS-Stats vermischt.
-
-**Hinweise:** Die Funktion ist optional und nach dem Update explizit zu aktivieren. Discord verwendet den bereits in der jeweiligen Serverkonfiguration hinterlegten Alert-Channel; Ingame nutzt die vorhandene WARDOGS-Broadcast-Funktion (maximal 200 Zeichen). Kein eigener API-Schlüssel oder Eingriff in die Gameserver-CFG notwendig. Nach Speichern den Management-Bot neu starten.
-
+Siehe [UPDATE-v3.12.73.md](UPDATE-v3.12.73.md) und [AUTDOGS-STATS-API.md](AUTDOGS-STATS-API.md).

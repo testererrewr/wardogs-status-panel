@@ -137,7 +137,7 @@ export function managedJoinCandidates(tracker, players, missingThreshold = 3, op
     if (current.has(id)) continue;
     const misses = Number(state.missing.get(id) || 0) + 1;
     if (!state.missingSince.has(id)) state.missingSince.set(id, now);
-    if (misses >= threshold) {
+    if (misses >= threshold && now - Number(state.missingSince.get(id) ?? now) >= Math.max(0, Number(options?.minAbsenceMs) || 0)) {
       state.active.delete(id);
       state.missing.delete(id);
       state.departed.set(id, { at: now, missingSince: Number(state.missingSince.get(id) || now) });

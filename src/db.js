@@ -701,7 +701,7 @@ function migrate(parsed) {
     announcementEnabled: b.announcementEnabled === true,
     announcementIntervalMinutes: Math.max(1, Math.min(1440, Number(b.announcementIntervalMinutes) || 15)),
     announcementMessages: String(b.announcementMessages || ''),
-    trackerJoinMode: ['ingame','discord','both'].includes(b.trackerJoinMode) ? b.trackerJoinMode : 'off',
+    trackerJoinMode: ['ingame','both'].includes(b.trackerJoinMode) ? 'ingame' : 'off',
     welcomeWhisperEnabled: b.welcomeWhisperEnabled === true,
     welcomeWhisperMessage: String(b.welcomeWhisperMessage || 'Hello {player}, welcome to the server! Join our Discord.').trim().slice(0, 200),
     dynamicNameEnabled: b.dynamicNameEnabled === true,

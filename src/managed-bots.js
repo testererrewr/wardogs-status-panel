@@ -14,8 +14,8 @@ import {
 } from 'discord.js';
 import { decryptSecret } from './crypto.js';
 import { safeHttpText } from './target-safety.js';
-import { getAutdogsPlayerStats } from './external-player-tracker.js';
-import { normalizeTrackerJoinMode, trackerJoinDestinations, renderTrackerJoinIngame, renderTrackerJoinDiscord } from './managed-tracker-join.js';
+import { getAutdogsGreeting } from './external-player-tracker.js';
+import { normalizeTrackerJoinMode, trackerJoinSteamId, deliverPrivateTrackerGreeting, TRACKER_JOIN_DELAY_MS, TRACKER_JOIN_MIN_ABSENCE_MS } from './managed-tracker-join.js';
 import { factionMatches, normalizeSteamId64, playerFaction, playerHasPlayableFaction, playerSteamId, playerWardogsApiId, wardogsPlayerRows , wardogsReportedPlayerCount } from './wardogs-players.js';
 import { createManagedJoinTracker, managedJoinCandidates, managedMatchBoundary, markManagedJoinBoundary, managedWelcomeFailed, managedWelcomeSucceeded, managedWelcomeTargets, renderManagedWelcomeMessage } from './managed-welcome.js';
 import { desiredDynamicServerName } from './managed-dynamic-name.js';
@@ -2266,51 +2266,33 @@ async function syncManagedLevelCap(bot, state, playerCount) {
   }
 }
 
-// Join announcements use the already-confirmed /v1/players join signal.
-// The HTTPS request is outside the WARDOGS RCON lane and is never awaited by
-// polling, so an unavailable tracker cannot freeze bot management.
-async function deliverTrackerJoin(bot, state, client, player) {
-  const steamId = playerSteamId(player);
-  if (!steamId || state.trackerJoinStopped) return;
-  let stats = null;
-  let trackerError = '';
-  try { stats = await getAutdogsPlayerStats(steamId); }
-  catch (error) { trackerError = String(error?.message || error).slice(0, 220); }
-  // The bot may have been disabled while the external lookup was in flight.
-  const fresh = getManagedBotRuntimeConfig(bot.id);
-  const mode = normalizeTrackerJoinMode(fresh?.trackerJoinMode);
-  if (!fresh?.enabled || !accessActive(fresh) || mode === 'off' || state.trackerJoinStopped) return;
-  if (!state.trackerJoinTracker?.active?.has(steamId)) return; // left before API responded
-  const targets = trackerJoinDestinations(mode);
-  const errors = [];
-  let sent = false;
-  if (targets.ingame) {
-    try {
-      const message = renderTrackerJoinIngame(player, stats);
-      await broadcastManaged(bot, message, { actor: 'autdogs-join' });
-      sent = true;
-    } catch (error) { errors.push(`Ingame: ${String(error?.message || error).slice(0, 160)}`); }
+// The documented API greeting goes only to its own player. No broadcast,
+// Discord message, chat history or audit entry containing external stats.
+async function deliverTrackerJoin(bot, state, item) {
+  await sleep(Math.max(0, item.readyAt - Date.now()));
+  const steamId = item.id;
+  const getContext = () => {
+    const fresh = getManagedBotRuntimeConfig(bot.id);
+    if (!fresh?.enabled || !accessActive(fresh) || normalizeTrackerJoinMode(fresh.trackerJoinMode) === 'off' || state.trackerJoinStopped || !state.trackerJoinTracker?.active?.has(steamId)) return null;
+    if (ignoredSteamIds(fresh).has(steamId) || dynamicBans(fresh).some(row => row.steamId === steamId)) return null;
+    const current = managedServerContexts(fresh).find(row => row._managedServerId === bot._managedServerId);
+    // Never redirect an in-flight greeting to a different server after config edits.
+    if (!current || baseUrl(current.wardogsBaseUrl) !== baseUrl(bot.wardogsBaseUrl)) return null;
+    return current;
+  };
+  try {
+    const result = await deliverPrivateTrackerGreeting({
+      steamId, getContext,
+      findPlayer: async (server, id) => wardogsPlayerRows(await wardogsRequest(server, '/v1/players')).find(row => trackerJoinSteamId(row) === id),
+      getGreeting: getAutdogsGreeting,
+      serverName: server => cachedRoster(server, 180_000)?.status?.serverName || server._managedServerLabel || server.name || 'AUTDOGS',
+      sendGreeting: (server, id, message) => wardogsRequest(server, `/v1/players/${encodeURIComponent(id)}/message`, { method: 'POST', body: { message } })
+    });
+    if (result === 'sent') setServerRuntime(bot, { lastTrackerJoinAt: nowIso(), lastTrackerJoinStatus: 'sent', lastTrackerJoinError: null });
+  } catch {
+    // Do not record the player's identity, greeting, API payload or echoed body.
+    setServerRuntime(bot, { lastTrackerJoinStatus: 'failed', lastTrackerJoinError: 'AUTDOGS greeting or private RCON delivery failed' });
   }
-  if (targets.discord) {
-    try {
-      if (!client?.isReady?.()) throw new Error('Discord not connected');
-      const channelId = String(bot.alertChannelId || '');
-      if (!validSnowflake(channelId)) throw new Error('Discord alert channel missing');
-      const channel = await client.channels.fetch(channelId);
-      if (!channel?.send) throw new Error('Discord alert channel cannot send messages');
-      await channel.send({
-        content: renderTrackerJoinDiscord(player, stats, bot._managedServerLabel || bot.name),
-        allowedMentions: { parse: [] }
-      });
-      sent = true;
-    } catch (error) { errors.push(`Discord: ${String(error?.message || error).slice(0, 160)}`); }
-  }
-  setServerRuntime(bot, {
-    lastTrackerJoinAt: nowIso(),
-    lastTrackerJoinPlayer: String(player?.name || steamId).slice(0, 80),
-    lastTrackerJoinStatus: sent ? (stats?.known ? 'stats' : 'join-only') : 'failed',
-    lastTrackerJoinError: [trackerError ? `AUTDOGS: ${trackerError}` : '', ...errors].filter(Boolean).join(' · ').slice(0, 300) || null
-  });
 }
 
 function queueTrackerJoins(bot, state, client, joinedPlayers) {
@@ -2318,25 +2300,23 @@ function queueTrackerJoins(bot, state, client, joinedPlayers) {
   if (!Array.isArray(state.trackerJoinQueue)) state.trackerJoinQueue = [];
   if (!(state.trackerJoinQueued instanceof Set)) state.trackerJoinQueued = new Set();
   for (const player of joinedPlayers) {
-    const id = playerSteamId(player);
+    const id = trackerJoinSteamId(player);
     if (!id || state.trackerJoinQueued.has(id)) continue;
     if (state.trackerJoinQueue.length >= TRACKER_JOIN_MAX_QUEUE) {
       setServerRuntime(bot, { lastTrackerJoinError: `Tracker join queue full (${TRACKER_JOIN_MAX_QUEUE}).` });
       break;
     }
     state.trackerJoinQueued.add(id);
-    state.trackerJoinQueue.push({ id, player });
+    state.trackerJoinQueue.push({ id, readyAt: Date.now() + TRACKER_JOIN_DELAY_MS });
   }
   while (state.trackerJoinQueue.length && state.trackerJoinActive < TRACKER_JOIN_MAX_WORKERS && !state.trackerJoinStopped) {
     const item = state.trackerJoinQueue.shift();
     state.trackerJoinActive += 1;
-    void deliverTrackerJoin(bot, state, client, item.player)
-      .catch(error => setServerRuntime(bot, { lastTrackerJoinError: String(error?.message || error).slice(0, 300) }))
-      .finally(() => {
-        state.trackerJoinActive -= 1;
-        state.trackerJoinQueued.delete(item.id);
-        queueTrackerJoins(bot, state, client, []);
-      });
+    void deliverTrackerJoin(bot, state, item).catch(() => setServerRuntime(bot, { lastTrackerJoinError: 'Private AUTDOGS greeting failed' })).finally(() => {
+      state.trackerJoinActive -= 1;
+      state.trackerJoinQueued.delete(item.id);
+      queueTrackerJoins(bot, state, client, []);
+    });
   }
 }
 
@@ -2421,7 +2401,8 @@ async function pollPlayers(bot, state, client) {
       state.trackerJoinMatchSnapshot = boundary.snapshot;
       if (boundary.changed) markManagedJoinBoundary(state.trackerJoinTracker, { carryoverMs: WELCOME_MATCH_CARRYOVER_MS });
     }
-    const trackerJoined = managedJoinCandidates(state.trackerJoinTracker, players, 3, {
+    const trackerJoined = managedJoinCandidates(state.trackerJoinTracker, players.filter(trackerJoinSteamId), 3, {
+      minAbsenceMs: TRACKER_JOIN_MIN_ABSENCE_MS,
       emptyRosterMissingThreshold: WELCOME_EMPTY_ROSTER_CONFIRM_POLLS
     });
     // Detached bounded lookups; banned/ignored players get no advertisements.
@@ -2583,8 +2564,7 @@ async function playerControl(bot, steamId) {
         new ButtonBuilder().setLabel('Steam').setStyle(ButtonStyle.Link).setURL(`https://steamcommunity.com/profiles/${steamId}`)
       ),
       new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`wd:pteam:${bot.id}:${steamId}`).setLabel('Set Team').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId(`wd:ptracker:${bot.id}:${steamId}`).setLabel('AUTDOGS Stats').setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId(`wd:pteam:${bot.id}:${steamId}`).setLabel('Set Team').setStyle(ButtonStyle.Primary)
       )
     ],
     ephemeral: true
@@ -2807,32 +2787,8 @@ async function handleButton(interaction, client, state) {
       await interaction.reply({ content: 'Management panel refreshed (latest available server snapshot).', ephemeral: true }); return true;
     }
     if (action === 'ptracker') {
-      // External read-only player stats. It never changes bans or server state
-      // and does not depend on the WARDOGS API being online.
-      const bot = interactionBot(interaction, botId, 'view'); if (!bot) return true;
-      const steamId = parts[3]; if (!validSteamId(steamId)) throw new Error('Invalid SteamID64');
-      await interaction.deferReply({ ephemeral: true });
-      let stats;
-      try { stats = await getAutdogsPlayerStats(steamId); }
-      catch (error) { await interaction.editReply(`AUTDOGS tracker unavailable: ${cut(error?.message || error, 220)}`); return true; }
-      if (!stats.known) {
-        await interaction.editReply(`AUTDOGS has no stats for ${steamId}. This does not affect WARDOGS player data.`);
-        return true;
-      }
-      const value=(v)=>v===null||v===undefined?'—':String(v);
-      const line=(p)=>`Kills: ${value(p.kills)} · Deaths: ${value(p.deaths)} · Headshots: ${value(p.headshots)}\nRounds: ${value(p.rounds)} · Playtime: ${p.playMs===null?'—':(p.playMs/3600000).toFixed(2)+' h'}`;
-      const embed = new EmbedBuilder()
-        .setTitle(cut(`AUTDOGS · ${stats.name}`, 256))
-        .setURL(stats.profileUrl)
-        .setDescription(`SteamID64: ${steamId}${stats.rank?'\nRank: '+cut(stats.rank,70):''}`)
-        .addFields(
-          { name: 'Lifetime', value: line(stats.lifetime) },
-          { name: stats.month.key?`Month ${stats.month.key}`:'Month', value: line(stats.month) },
-          { name: cut(stats.season.name || 'Season',256), value: line(stats.season) }
-        )
-        .setFooter({ text: 'External AUTDOGS stats · independent from WARDOGS server data' });
-      await interaction.editReply({ embeds: [embed] });
-      return true;
+      // Old Discord messages may retain the removed button; never fetch stats.
+      await interaction.reply({ content: 'AUTDOGS statistics are now delivered only to the player in-game.', ephemeral: true }); return true;
     }
     if (['pkick','pban','pwhisper','pkill','pteam'].includes(action)) {
       const steamId = parts[3]; if (!validSteamId(steamId)) throw new Error('Invalid SteamID64');

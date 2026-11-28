@@ -75,7 +75,7 @@ function pinnedLookup(addresses) {
   };
 }
 
-export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET', headers = {}, body, timeoutMs = 8000, maxBytes = 1024 * 1024 } = {}) {
+export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET', headers = {}, body, timeoutMs = 8000, maxBytes = 1024 * 1024, retryTransient = true } = {}) {
   // End-to-end deadline starts BEFORE DNS resolution. req.setTimeout alone
   // does not cover DNS and TCP connection setup; a dead RCON endpoint could
   // otherwise leave both the Stats and Management bots stuck at "connected".
@@ -97,7 +97,7 @@ export async function safeHttpText(rawUrl, { allowPrivate = false, method = 'GET
   const transport = url.protocol === 'https:' ? https : http;
   const requestHeaders = { 'Accept-Encoding': 'identity', ...headers };
   const requestMethod = String(method || 'GET').toUpperCase();
-  const canRetry = requestMethod === 'GET' || requestMethod === 'HEAD';
+  const canRetry = retryTransient && (requestMethod === 'GET' || requestMethod === 'HEAD');
 
   // Node's http.request() automatically falls back to
   // `Transfer-Encoding: chunked` when req.write() is used without a known
