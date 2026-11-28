@@ -1,4 +1,4 @@
-## v3.12.69 – Custom-Bot-Upload: Build und Start zuverlässig ausführen
+## v3.12.70 – Custom-Bot-Upload: Build und Start zuverlässig ausführen
 
 - Der Runner bekommt beim Update einen expliziten absoluten Host-Pfad für `custom-bots`. Er hängt nicht mehr zwingend von Docker-Selbstinspektion anhand des Containernamens ab.
 - `docker build` wird direkt nach einem Upload/Neu-Bauen ausgeführt; der Host-Pfad wird erst danach benötigt. Build-/Create-/Start-Phasen erhalten eindeutige Logs und Fehler.
@@ -645,3 +645,19 @@ Die Management-Ansicht aktualisiert sich separat im laufenden Panel. Die BOT-Ges
 - Existing management panel messages are preserved across bot restarts and reused.
 - Restore missing management panels via **Discord Panel wiederherstellen** in the management bot configuration.
 - Season 2 feed endpoint import fixed for the protected manual configuration screen.
+
+
+### v3.12.70 – WARDOGS API connection diagnostics
+
+End-to-end HTTP request deadlines (including DNS/TCP/TLS), per-server Management status errors, safe Discord error indicators and additional player-count response formats for WARDOGS Stats Bots. See [UPDATE-v3.12.70.md](UPDATE-v3.12.70.md).
+
+
+### Externer Spielertracker im WARDOGS Management-Bot (v3.12.71)
+
+- **AUTDOGS**: Öffentliche Spielerstatistiken über `https://autdogs.at/api/stats/{SteamID64}`.
+- Unter **Bot Services → Management Bot** gibt es eine SteamID64-Suche; jede Live-Spielerzeile bietet **AUTDOGS Stats**.
+- Im Discord-Management-Panel: **Players → Spieler auswählen → AUTDOGS Stats** (ephemere/private Antwort).
+- Gesamt-, Monats- und Saisonwerte werden einzeln angezeigt; es erfolgt **keine** Zusammenführung mit WARDOGS/Stats-Bot-Daten oder Nutzung für Bans.
+- Nur bei aktivem Benutzeraufruf wird das externe System abgefragt. Timeout 4 s, kleine 45-s-In-Memory-Cache, maximal 64 KiB Antwort, fester öffentlicher HTTPS-Host.
+- Datenweitergabe: Bei einer Suche wird die angegebene SteamID64 an AUTDOGS gesendet.
+- Andere Tracker erfordern eigene dokumentierte API-Endpunkte und Schemas.
